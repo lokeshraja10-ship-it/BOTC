@@ -492,6 +492,29 @@ async function startDay() {
   const g = S.game;
   await updateDoc(gRef(), { voteCountdown:null, phase: "day", day: (g.day || 0) + 1, awake: null, nomination: null, announcement: `Dawn of day ${(g.day || 0) + 1}.` });
 }
+async function previousPhase() {
+  const g = S.game;
+  if (!g || g.phase === "setup") return toast("The game is already at setup.", "err");
+  let patch, label;
+  if (g.phase === "night") {
+    const n = Math.max(0, (g.night || 0) - 1);
+    if (n >= 1) {
+      patch = { phase: "night", night: n, awake: null, nomination: null, voteCountdown: null, announcement: `Returned to night ${n}.` };
+      label = `Night ${n}`;
+    } else {
+      patch = { phase: "setup", night: 0, day: 0, awake: null, nomination: null, voteCountdown: null, announcement: "Returned to setup." };
+      label = "Setup";
+    }
+  } else {
+    const n = Math.max(1, g.day || 1);
+    patch = { phase: "night", night: n, day: Math.max(0, n - 1), awake: null, nomination: null, voteCountdown: null, announcement: `Returned to night ${n}.` };
+    label = `Night ${n}`;
+  }
+  if (!confirm(`Go back to ${label}? Characters, seats and player status will be kept.`)) return;
+  await updateDoc(gRef(), patch);
+  toast(`Returned to ${label}.`, "ok");
+  if (patch.phase === "night") nightOrderModal();
+}
 
 function nominateModal(nominee = null) {
   const alive = seats();
@@ -788,6 +811,7 @@ function menu() {
     items.push("Game");
     it("🌙", "Night order", nightOrderModal);
     it(g.phase === "night" ? "☀" : "☾", g.phase === "night" ? "Start day" : "Start night", safe(g.phase === "night" ? startDay : startNight));
+    if (g.phase !== "setup") it("↶", "Undo last phase", safe(previousPhase));
     if (g.phase === "day") it("⚖", "New nomination", () => nominateModal());
     it("💬", "Messaging controls", chatControlModal);
     it("♻", "New game, same players", safe(resetGame));
