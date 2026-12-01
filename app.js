@@ -408,7 +408,7 @@ async function killSeat(id, dead = true, announce = true) {
 async function sendInfo(seatId, text) {
   const u = S.claims[seatId];
   if (!u) return toast(`${seatById(seatId)?.name} has no device seated – tell them in person.`, "err");
-  await setDoc(dref("private", u), { inbox: arrayUnion({ text, at: Date.now(), night: S.game.night || 0, day: S.game.day || 0 }) }, { merge: true });
+  await setDoc(dref("private", u), { inbox: arrayUnion({ text, at: Date.now(), night: S.game.night || 0, day: S.game.day || 0, phase: S.game.phase || "setup" }) }, { merge: true });
   toast("Sent privately to " + seatById(seatId).name, "ok");
 }
 
@@ -486,11 +486,26 @@ function bluffsModal() {
 async function startNight() {
   const g = S.game;
   await updateDoc(gRef(), { voteCountdown:null, phase: "night", night: (g.night || 0) + 1, awake: null, nomination: null, announcement: "Night has fallen." });
+  purgeSeenInfo();
   nightOrderModal();
 }
 async function startDay() {
   const g = S.game;
   await updateDoc(gRef(), { voteCountdown:null, phase: "day", day: (g.day || 0) + 1, awake: null, nomination: null, announcement: `Dawn of day ${(g.day || 0) + 1}.` });
+  purgeSeenInfo();
+}
+/* GM: permanently delete Storyteller info that players have already seen, once its phase is over. */
+async function purgeSeenInfo() {
+  try {
+    const b = writeBatch(db); let n = 0;
+    for (const u of Object.values(S.claims || {})) {
+      const snap = await getDoc(dref("private", u)); if (!snap.exists()) continue;
+      const d = snap.data(), inbox = d.inbox || [], seen = d.inboxSeenAt || 0;
+      const keep = inbox.filter(m => (m.at || 0) > seen);
+      if (keep.length !== inbox.length) { b.update(dref("private", u), { inbox: keep }); n++; }
+    }
+    if (n) await b.commit();
+  } catch (e) { console.warn("purgeSeenInfo", e); }
 }
 async function previousPhase() {
   const g = S.game;
@@ -498,13 +513,8 @@ async function previousPhase() {
   let patch, label;
   if (g.phase === "night") {
     const n = Math.max(0, (g.night || 0) - 1);
-    if (n >= 1) {
-      patch = { phase: "night", night: n, awake: null, nomination: null, voteCountdown: null, announcement: `Returned to night ${n}.` };
-      label = `Night ${n}`;
-    } else {
-      patch = { phase: "setup", night: 0, day: 0, awake: null, nomination: null, voteCountdown: null, announcement: "Returned to setup." };
-      label = "Setup";
-    }
+    if (n >= 1) { patch = { phase: "night", night: n, awake: null, nomination: null, voteCountdown: null, announcement: `Returned to night ${n}.` }; label = `Night ${n}`; }
+    else { patch = { phase: "setup", night: 0, day: 0, awake: null, nomination: null, voteCountdown: null, announcement: "Returned to setup." }; label = "Setup"; }
   } else {
     const n = Math.max(1, g.day || 1);
     patch = { phase: "night", night: n, day: Math.max(0, n - 1), awake: null, nomination: null, voteCountdown: null, announcement: `Returned to night ${n}.` };
@@ -606,6 +616,22 @@ function infoPrompt(seatId) {
 }
 
 /* ---------------- player: private ---------------- */
+// A message belongs to the phase in which the Storyteller sent it.
+function infoPhaseOver(m) {
+  const g = S.game || {};
+  if (m.phase === "day") return !(g.phase === "day" && g.day === m.day);
+  if (m.phase === "setup") return g.phase !== "setup";
+  return !(g.phase === "night" && g.night === m.night);
+}
+// Hide info once it has been seen AND its night/day is over.
+function visibleInbox() {
+  const seen = S.priv?.inboxSeenAt || 0;
+  return (S.priv?.inbox || []).filter(m => !((m.at || 0) <= seen && infoPhaseOver(m)));
+}
+function markInfoSeen(list) {
+  const mx = Math.max(0, ...list.map(m => m.at || 0));
+  if (mx > (S.priv?.inboxSeenAt || 0)) updateDoc(dref("private", uid()), { inboxSeenAt: mx }).catch(e => console.warn("markInfoSeen", e));
+}
 function onPrivate(prev) {
   if (!S.priv) return;
   // Missing roleSeen means an older session, so it is treated as already viewed.
@@ -614,7 +640,8 @@ function onPrivate(prev) {
   if (prev && b > a) { toast("📨 New information from the Storyteller"); if (S.game?.phase !== "night") safe(myCharacterModal)(); }
 }
 async function myCharacterModal() {
-  const inbox = [...(S.priv?.inbox || [])].reverse();
+  const inbox = [...visibleInbox()].reverse();
+  markInfoSeen(inbox);
   const canReveal = !!S.priv?.role && S.priv?.roleSeen === false;
   let revealHtml;
   if (canReveal) {
@@ -632,7 +659,7 @@ async function myCharacterModal() {
   }
   openModal(`<div class="reveal">${revealHtml}</div>
     <div class="sect inbox"><h3>📨 From the Storyteller</h3>
-      ${inbox.length ? inbox.map(m => `<div class="msg st"><div class="who">${m.night ? "Night " + m.night : m.day ? "Day " + m.day : "Setup"}</div>${esc(m.text)}</div>`).join("") : `<p class="muted small">Nothing yet.</p>`}</div>
+      ${inbox.length ? inbox.map(m => `<div class="msg st"><div class="who">${m.night ? "Night " + m.night : m.day ? "Day " + m.day : "Setup"}</div>${esc(m.text)}</div>`).join("") : `<p class="muted small">No current information. Earlier information is removed once its night is over.</p>`}</div>
     <p class="small muted">Your seat is assigned by the Storyteller.</p>`);
 }
 function notesModal() {
@@ -647,7 +674,7 @@ function notesModal() {
 function renderNightOverlay() {
   const ov = $("#nightOverlay"), g = S.game;
   if (isGM() || g.phase !== "night") { ov.hidden = true; S.ui.overlayKey = ""; return; }
-  const me = mySeat(), awake = me && g.awake === me, inboxN = (S.priv?.inbox || []).length;
+  const me = mySeat(), awake = me && g.awake === me, inboxN = visibleInbox().length;
   const key = [g.night, awake, inboxN, S.priv?.role, seats().length].join("|");
   ov.hidden = false;
   if (key === S.ui.overlayKey) return;
@@ -659,7 +686,8 @@ function renderNightOverlay() {
       <p class="muted small">This screen will change if the Storyteller wakes you.</p>
       <div class="btnrow" style="justify-content:center"><button class="btn ghost sm" id="ovMe">📨 My private info</button><button class="btn ghost sm" id="ovNotes">📝 Notes</button></div></div>`;
   } else {
-    const last = (S.priv?.inbox || []).filter(m => m.night === g.night).reverse();
+    const last = visibleInbox().filter(m => m.night === g.night).reverse();
+    markInfoSeen(last);
     ov.innerHTML = `<div class="nightcard"><div class="moon" style="width:70px;height:70px"></div><h2>You are awake</h2>
       <p class="muted small">Your character remains hidden after the one-time reveal.</p>
       ${last.length ? `<div class="panel">${last.map(m => `<div class="msg st">${esc(m.text)}</div>`).join("")}</div>` : ""}
